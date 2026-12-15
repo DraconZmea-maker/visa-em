@@ -30,7 +30,7 @@ jobs:
           name: Visa-Em-Android-APK
           path: Visa-Em-1.0-Android.zip
   ios:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Generate Xcode project
