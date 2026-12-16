@@ -7,19 +7,33 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
+import android.view.Gravity;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.ConsoleMessage;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://draconzmea-maker.github.io/visa-em/";
     private static final int CAMERA_REQUEST = 7, FILE_REQUEST = 8;
     private WebView web;
+    private FrameLayout root;
+    private LinearLayout diagnostic;
+    private TextView detail;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private String lastError = "";
+    private int generation = 0;
+    private boolean renderGone = false;
     private PermissionRequest pendingCamera;
     private ValueCallback<Uri[]> fileCallback;
 
@@ -35,7 +49,9 @@ public class MainActivity extends Activity {
         web.setBackgroundColor(Color.rgb(19, 9, 24));
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
+        web.getSettings().setAllowFileAccess(true); // Bundled diagnostic fallback only.
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        web.clearCache(true); // Keep localStorage and Supabase session.
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -47,10 +63,33 @@ public class MainActivity extends Activity {
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request,
                 android.webkit.WebResourceError error) {
-                if (request.isForMainFrame()) showOffline();
+                if (request.isForMainFrame()) showError("Ошибка сети: " + error.getDescription());
+            }
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                android.webkit.WebResourceResponse response) {
+                if (request.isForMainFrame()) showError("Ошибка HTTP " + response.getStatusCode());
+            }
+            @Override public void onPageFinished(WebView view, String url) {
+                // Unregister a stale PWA worker while preserving Auth localStorage.
+                if (url.startsWith(HOME)) view.evaluateJavascript(
+                    "navigator.serviceWorker?.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{})", null);
+                handler.postDelayed(() -> checkReady(false), 2000);
+            }
+            @Override public boolean onRenderProcessGone(WebView view,
+                android.webkit.RenderProcessGoneDetail detail) {
+                renderGone = true;
+                root.removeView(view);
+                view.destroy();
+                showError("Веб-процесс завершился. Повторите загрузку.");
+                return true;
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onConsoleMessage(ConsoleMessage message) {
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR)
+                    lastError = message.message() + " (" + message.sourceId() + ":" + message.lineNumber() + ")";
+                return super.onConsoleMessage(message);
+            }
             @Override public void onPermissionRequest(PermissionRequest request) {
                 runOnUiThread(() -> {
                     if (!trusted(request.getOrigin()) || !java.util.Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
@@ -72,8 +111,45 @@ public class MainActivity extends Activity {
                 catch (Exception e) { fileCallback = null; return false; }
             }
         });
-        setContentView(web);
-        web.loadUrl(HOME);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.rgb(19, 9, 24));
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        diagnostic = new LinearLayout(this);
+        diagnostic.setOrientation(LinearLayout.VERTICAL);
+        diagnostic.setGravity(Gravity.CENTER);
+        diagnostic.setPadding(30, 40, 30, 40);
+        diagnostic.setBackgroundColor(Color.rgb(19, 9, 24));
+        TextView title = new TextView(this);
+        title.setText("Виза Эм");
+        title.setTextSize(29);
+        title.setTextColor(Color.rgb(239, 214, 161));
+        title.setGravity(Gravity.CENTER);
+        diagnostic.addView(title);
+        detail = new TextView(this);
+        detail.setText("Загрузка приложения…");
+        detail.setTextSize(17);
+        detail.setTextColor(Color.rgb(239, 214, 161));
+        detail.setGravity(Gravity.CENTER);
+        detail.setPadding(0, 24, 0, 24);
+        diagnostic.addView(detail);
+        Button retry = new Button(this);
+        retry.setText("Повторить загрузку");
+        retry.setOnClickListener(v -> loadRemote());
+        diagnostic.addView(retry);
+        retry.setTag("retry");
+        Button local = new Button(this);
+        local.setText("Открыть встроенную копию");
+        local.setOnClickListener(v -> {
+            generation++;
+            showLoading("Открывается встроенная копия. Для проверки виз нужен сервер.");
+            web.loadUrl("file:///android_asset/web/index.html");
+            watch(generation);
+        });
+        diagnostic.addView(local);
+        local.setTag("local");
+        root.addView(diagnostic, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        loadRemote();
     }
 
     private void grantCamera() {
@@ -99,15 +175,46 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showOffline() {
-        TextView message = new TextView(this);
-        message.setText("Виза Эм\n\nНет подключения к интернету. Для проверки виз нужен сервер.\n\nНажмите, чтобы повторить.");
-        message.setTextSize(19);
-        message.setTextColor(Color.rgb(239, 214, 161));
-        message.setBackgroundColor(Color.rgb(19, 9, 24));
-        message.setPadding(32, 80, 32, 32);
-        message.setOnClickListener(v -> { setContentView(web); web.loadUrl(HOME); });
-        setContentView(message);
+    private void showLoading(String message) {
+        diagnostic.setVisibility(View.VISIBLE);
+        detail.setText(message);
+        diagnostic.findViewWithTag("retry").setVisibility(View.GONE);
+        diagnostic.findViewWithTag("local").setVisibility(View.GONE);
+    }
+
+    private void showError(String message) {
+        diagnostic.setVisibility(View.VISIBLE);
+        detail.setText(message + (lastError.isEmpty() ? "" : "\n\n" + lastError));
+        diagnostic.findViewWithTag("retry").setVisibility(View.VISIBLE);
+        diagnostic.findViewWithTag("local").setVisibility(View.VISIBLE);
+    }
+
+    private void loadRemote() {
+        if (renderGone) { recreate(); return; }
+        generation++;
+        lastError = "";
+        showLoading("Загрузка приложения…");
+        web.clearCache(true);
+        web.loadUrl(HOME);
+        watch(generation);
+    }
+
+    private void watch(int current) {
+        handler.postDelayed(() -> {
+            if (generation == current && diagnostic.getVisibility() == View.VISIBLE) checkReady(true);
+        }, 15000);
+    }
+
+    private void checkReady(boolean finalCheck) {
+        if (diagnostic.getVisibility() != View.VISIBLE) return;
+        web.evaluateJavascript("document.getElementById('root')?.children.length || 0", value -> {
+            try {
+                if (Integer.parseInt(value) > 0) diagnostic.setVisibility(View.GONE);
+                else if (finalCheck) showError("Не удалось открыть интерфейс. Проверьте интернет и повторите загрузку.");
+            } catch (Exception error) {
+                if (finalCheck) showError("Ошибка JavaScript при запуске.");
+            }
+        });
     }
 
     @Override public void onBackPressed() {
@@ -115,8 +222,10 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (pendingCamera != null) pendingCamera.deny();
         if (fileCallback != null) fileCallback.onReceiveValue(null);
-        web.destroy(); super.onDestroy();
+        if (!renderGone) web.destroy();
+        super.onDestroy();
     }
 }

@@ -2,7 +2,7 @@ name: Build mobile installers
 on:
   push:
     branches: [main]
-    paths: ['native/**', '.github/workflows/native.yml']
+    paths: ['native/**', 'src/**', 'public/**', 'index.html', 'vite.config.ts', 'package*.json', '.github/workflows/native.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,6 +11,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build bundled mobile web assets
+        run: |
+          npm run build -- --mode mobile
+          test -s dist/index.html
+          test -n "$(find dist/assets -name '*.js' -print -quit)"
+          test -n "$(find dist/assets -name '*.css' -print -quit)"
+          mkdir -p native/android/app/src/main/assets/web
+          cp -R dist/. native/android/app/src/main/assets/web/
+        env:
+          VITE_SUPABASE_URL: https://hkmxzmgknbchismbeaon.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_wEZHGUlEMU-flfch7uvlTw__Z3D7hwK
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,6 +49,20 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build bundled mobile web assets
+        run: |
+          npm run build -- --mode mobile
+          test -s dist/index.html
+          test -n "$(find dist/assets -name '*.js' -print -quit)"
+          test -n "$(find dist/assets -name '*.css' -print -quit)"
+        env:
+          VITE_SUPABASE_URL: https://hkmxzmgknbchismbeaon.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_wEZHGUlEMU-flfch7uvlTw__Z3D7hwK
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -41,6 +71,9 @@ jobs:
       - name: Build unsigned iPhone app
         run: |
           xcodebuild -project native/ios/VisaEm.xcodeproj -scheme VisaEm -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/visa-build" CODE_SIGNING_ALLOWED=NO build
+          mkdir -p "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web"
+          cp -R dist/. "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web/"
+          test -s "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web/index.html"
           mkdir Payload
           cp -R "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app" Payload/
           zip -qry Visa-Em-1.0-iPhone-UNSIGNED.ipa Payload
