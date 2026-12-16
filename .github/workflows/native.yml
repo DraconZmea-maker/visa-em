@@ -1,8 +1,8 @@
-name: Build mobile installers
+name: Build and verify mobile installers
 on:
   push:
     branches: [main]
-    paths: ['native/**', 'src/**', 'public/**', 'index.html', 'vite.config.ts', 'package*.json', '.github/workflows/native.yml']
+    paths: ['native/**', 'scripts/**', 'src/**', 'public/**', 'capacitor.config.ts', 'index.html', 'vite.config.ts', 'package*.json', '.github/workflows/native.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,73 +12,103 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
+        with: {node-version: 22, cache: npm}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: android-actions/setup-android@v3
       - run: npm ci
-      - name: Build bundled mobile web assets
+      - name: Build and sync local web application
         run: |
           npm run build -- --mode mobile
-          test -s dist/index.html
-          test -n "$(find dist/assets -name '*.js' -print -quit)"
-          test -n "$(find dist/assets -name '*.css' -print -quit)"
-          mkdir -p native/android/app/src/main/assets/web
-          cp -R dist/. native/android/app/src/main/assets/web/
+          python3 scripts/verify_mobile_assets.py dist
+          npx cap add android
+          npx cap sync android
+          python3 scripts/prepare_native.py android
+          python3 scripts/verify_mobile_assets.py android/app/src/main/assets/public
         env:
           VITE_SUPABASE_URL: https://hkmxzmgknbchismbeaon.supabase.co
           VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_wEZHGUlEMU-flfch7uvlTw__Z3D7hwK
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-      - name: Build signed debug APK
-        working-directory: native/android
-        run: gradle --no-daemon assembleDebug
-      - name: Prepare APK ZIP
+      - name: Build Android APK
+        run: cd android && chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+      - name: Verify packaged Android assets
         run: |
-          cp native/android/app/build/outputs/apk/debug/app-debug.apk Visa-Em-1.0-Android.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          with ZipFile('android/app/build/outputs/apk/debug/app-debug.apk') as apk:
+              files = {f.filename for f in apk.infolist()}
+              for file in Path('dist').rglob('*'):
+                  if file.is_file():
+                      name = 'assets/public/' + file.relative_to('dist').as_posix()
+                      assert name in files and apk.read(name) == file.read_bytes(), name
+          print('Android APK contains exact HTML, JS, CSS and image bytes')
+          PY
+      - name: Boot Android and check the actual interface
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          script: |
+            adb install android/app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -n com.emilux.visaem/.MainActivity
+            sleep 15
+            adb shell uiautomator dump /sdcard/visa-window.xml
+            adb pull /sdcard/visa-window.xml visa-window.xml
+            grep -q 'ГРАЖДАНЕ' visa-window.xml
+      - name: Package verified Android APK
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Visa-Em-1.0-Android.apk
           zip -9 Visa-Em-1.0-Android.zip Visa-Em-1.0-Android.apk
       - uses: actions/upload-artifact@v4
-        with:
-          name: Visa-Em-Android-APK
-          path: Visa-Em-1.0-Android.zip
+        with: {name: Visa-Em-Android-APK, path: Visa-Em-1.0-Android.zip}
   ios:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
+        with: {node-version: 22, cache: npm}
       - run: npm ci
-      - name: Build bundled mobile web assets
+      - name: Build and sync local web application
         run: |
           npm run build -- --mode mobile
-          test -s dist/index.html
-          test -n "$(find dist/assets -name '*.js' -print -quit)"
-          test -n "$(find dist/assets -name '*.css' -print -quit)"
+          python3 scripts/verify_mobile_assets.py dist
+          npx cap add ios
+          npx cap sync ios
+          python3 scripts/prepare_native.py ios
+          python3 scripts/verify_mobile_assets.py ios/App/App/public
         env:
           VITE_SUPABASE_URL: https://hkmxzmgknbchismbeaon.supabase.co
           VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_wEZHGUlEMU-flfch7uvlTw__Z3D7hwK
-      - name: Generate Xcode project
+      - name: Build and check iPhone simulator screen
         run: |
-          brew install xcodegen
-          cd native/ios
-          xcodegen generate
-      - name: Build unsigned iPhone app
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for k,v in sorted(d.items(),reverse=True) for x in v if "iPhone" in x["name"] and x["isAvailable"]))')
+          xcrun simctl boot "$SIM_ID"
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Release -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/visa-simulator" CODE_SIGNING_ALLOWED=NO build
+          python3 scripts/verify_mobile_assets.py "$RUNNER_TEMP/visa-simulator/Build/Products/Release-iphonesimulator/App.app/public"
+          xcrun simctl install "$SIM_ID" "$RUNNER_TEMP/visa-simulator/Build/Products/Release-iphonesimulator/App.app"
+          xcrun simctl launch "$SIM_ID" com.emilux.visaem
+          sleep 15
+          xcrun simctl io "$SIM_ID" screenshot "$RUNNER_TEMP/visa-simulator.png"
+          swift scripts/check_simulator.swift "$RUNNER_TEMP/visa-simulator.png"
+      - name: Build unsigned iPhone app after simulator passes
         run: |
-          xcodebuild -project native/ios/VisaEm.xcodeproj -scheme VisaEm -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/visa-build" CODE_SIGNING_ALLOWED=NO build
-          mkdir -p "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web"
-          cp -R dist/. "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web/"
-          test -s "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app/web/index.html"
+          xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/visa-device" CODE_SIGNING_ALLOWED=NO build
+          python3 scripts/verify_mobile_assets.py "$RUNNER_TEMP/visa-device/Build/Products/Release-iphoneos/App.app/public"
           mkdir Payload
-          cp -R "$RUNNER_TEMP/visa-build/Build/Products/Release-iphoneos/VisaEm.app" Payload/
+          cp -R "$RUNNER_TEMP/visa-device/Build/Products/Release-iphoneos/App.app" Payload/
           zip -qry Visa-Em-1.0-iPhone-UNSIGNED.ipa Payload
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          with ZipFile('Visa-Em-1.0-iPhone-UNSIGNED.ipa') as ipa:
+              files = {f.filename for f in ipa.infolist()}
+              for file in Path('dist').rglob('*'):
+                  if file.is_file():
+                      name = 'Payload/App.app/public/' + file.relative_to('dist').as_posix()
+                      assert name in files and ipa.read(name) == file.read_bytes(), name
+          print('IPA contains exact HTML, JS, CSS and image bytes')
+          PY
           zip -9 Visa-Em-1.0-iPhone.zip Visa-Em-1.0-iPhone-UNSIGNED.ipa
       - uses: actions/upload-artifact@v4
-        with:
-          name: Visa-Em-iPhone-IPA
-          path: Visa-Em-1.0-iPhone.zip
+        with: {name: Visa-Em-iPhone-IPA, path: Visa-Em-1.0-iPhone.zip}
