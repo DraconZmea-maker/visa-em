@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: 22, cache: npm}
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
+        with: {distribution: temurin, java-version: '21'}
       - run: npm ci
       - name: Build and sync local web application
         run: |
